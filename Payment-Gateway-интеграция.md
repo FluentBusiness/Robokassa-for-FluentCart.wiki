@@ -1,4 +1,4 @@
-[Сстраница документации](https://dev.fluentcart.com/payment-methods-integration/)
+[Страница документации](https://dev.fluentcart.com/payment-methods-integration/)
 
 # Интеграция платежного шлюза
 
