@@ -869,3 +869,314 @@ class IPN
 - Модульная обработка событий
 - Правильные коды HTTP-ответа
 - Ранний выход после обработки
+
+# Полная интеграция интерфейса
+
+## Управление несколькими скриптами
+
+```php
+public function getEnqueueScriptSrc($hasSubscription = 'no'): array
+{
+    $paddleJsUrl = 'https://cdn.paddle.com/paddle/v2/paddle.js';
+
+    return [
+        [
+            'handle' => 'fluent-cart-checkout-sdk-paddle-js',
+            'src' => $paddleJsUrl,
+        ],
+        [
+            'handle' => 'fluent-cart-paddle-checkout',
+            'src' => Vite::getEnqueuePath('public/payment-methods/paddle-checkout.js'),
+            'deps' => ['fluent-cart-checkout-sdk-paddle-js']
+        ]
+    ];
+}
+
+public function getLocalizeData(): array
+{
+    return [
+        'fct_paddle_data' => [
+            'translations' => [
+                'Paddle SDK is not loaded. Please ensure the Paddle script is included.' => __('Paddle SDK is not loaded...', 'fluent-cart-pro'),
+                'Paddle client token is missing or invalid.' => __('Paddle client token is missing or invalid.', 'fluent-cart-pro'),
+                'Pay with Paddle' => __('Pay with Paddle', 'fluent-cart-pro'),
+                'Secure payment powered by Paddle' => __('Secure payment powered by Paddle', 'fluent-cart-pro'),
+                'Order creation failed' => __('Order creation failed', 'fluent-cart-pro'),
+                'Failed to create order' => __('Failed to create order', 'fluent-cart-pro'),
+                'No Paddle price IDs found in order data. Please ensure Paddle products are properly configured.' => __('No Paddle price IDs found...', 'fluent-cart-pro'),
+                'Error: Missing transaction ID' => __('Error: Missing transaction ID', 'fluent-cart-pro'),
+                'Payment failed' => __('Payment failed', 'fluent-cart-pro'),
+                'An error occurred. Please try again.' => __('An error occurred. Please try again.', 'fluent-cart-pro'),
+            ]
+        ]
+    ];
+}
+```
+
+## Обработка динамической информации о заказе
+
+```php
+public function getOrderInfo(array $data)
+{
+    $cart = CartHelper::getCart();
+    $checkOutHelper = new CartCheckoutHelper(true);
+    $shippingChargeData = (new WebCheckoutHandler())->getShippingChargeData($cart);
+    $shippingCharge = Arr::get($shippingChargeData, 'charge');
+    $totalPrice = $checkOutHelper->getItemsAmountTotal(false) + $shippingCharge;
+
+    $items = $checkOutHelper->getItems();
+    $hasSubscription = $this->validateSubscriptions($items);
+
+    $clientToken = $this->settings->getClientToken();
+    $settings = $this->settings->get();
+
+    // Подготовить аргументы оплаты интерфейса
+    $paymentArgs = [
+        'client_token' => $clientToken ?: '',
+        'mode' => $this->settings->getMode(), // Текущий режим оплаты из настроек
+        'paddle_checkout_button_text' => Arr::get($settings, 'paddle_checkout_button_text', ''),
+        'paddle_checkout_button_color' => Arr::get($settings, 'paddle_checkout_button_color', ''),
+        'paddle_checkout_button_hover_color' => Arr::get($settings, 'paddle_checkout_button_hover_color', ''),
+        'paddle_checkout_button_text_color' => Arr::get($settings, 'paddle_checkout_button_text_color', ''),
+        'paddle_checkout_button_font_size' => Arr::get($settings, 'paddle_checkout_button_font_size', '')
+    ];
+
+    // Подготовить детали оплаты
+    $paymentDetails = [
+        'mode' => 'payment',
+        'theme' => Arr::get($settings, 'paddle_checkout_theme', 'light'),
+        'amount' => Helper::toDecimalWithoutComma($totalPrice),
+        'currency' => strtoupper(CurrencySettings::get('currency')),
+        'locale' => (new StoreSettings())->get('locale', 'en'),
+    ];
+
+    if ($hasSubscription) {
+        $paymentDetails['mode'] = 'subscription';
+    }
+
+    $this->checkCurrencySupport();
+
+    wp_send_json([
+        'status' => 'success',
+        'payment_args' => $paymentArgs,
+        'intent' => $paymentDetails,
+        'has_subscription' => $hasSubscription,
+        'message' => __('Order info retrieved!', 'fluent-cart-pro')
+    ], 200);
+}
+```
+
+**Ключевые сведения:**
+
+- Динамическая загрузка ресурсов: Внешний SDK + пользовательские скрипты интеграции
+- Реализация JavaScript оформления заказа Paddle
+- Реализация JavaScript интерфейса обрабатывает опыт оформления заказа клиента:
+
+```javascript
+// Файл: resources/public/payment-methods/paddle-checkout.js
+class PaddleCheckout {
+    constructor(form, orderHandler, response, paymentLoader) {
+        this.form = form;
+        this.orderHandler = orderHandler;
+        this.data = response;
+        this.paymentArgs = response?.payment_args || {};
+        this.intent = response?.intent || {};
+        this.paymentLoader = paymentLoader;
+        this.currentOrderData = null;
+        this.$t = this.translate.bind(this);
+    }
+
+    translate(string) {
+        const translations = window.fct_paddle_data?.translations || {};
+        return translations[string] || string;
+    }
+
+    init() {
+        const paddleButtonContainer = document.querySelector('.fluent-cart-checkout_embed_payment_container_paddle');
+        if (!paddleButtonContainer) {
+            console.error('Paddle container not found');
+            return;
+        }
+
+        // Очистить любой существующий контент
+        paddleButtonContainer.innerHTML = '';
+
+        // Инициализировать Paddle SDK и создать кнопку
+        this.initializePaddleSDK()
+            .then(() => {
+                this.createPaddleButton(paddleButtonContainer);
+            })
+            .catch((error) => {
+                console.error('Paddle initialization error:', error);
+                this.displayErrorMessage(paddleButtonContainer, error.message);
+            });
+    }
+
+    async initializePaddleSDK() {
+        if (typeof Paddle === 'undefined') {
+            throw new Error(this.$t('Paddle SDK is not loaded. Please ensure the Paddle script is included.'));
+        }
+
+        const clientToken = this.paymentArgs?.client_token;
+        const environment = this.paymentArgs?.mode === 'test' ? 'sandbox' : 'production';
+
+        if (!clientToken) {
+            throw new Error(this.$t('Paddle client token is missing or invalid.'));
+        }
+
+        Paddle.Environment.set(environment);
+        Paddle.Initialize({
+            token: clientToken.trim(),
+            eventCallback: (data) => {
+                this.handlePaddleEvent(data);
+            }
+        });
+    }
+
+    createPaddleButton(container) {
+        const paddleButton = document.createElement('button');
+        paddleButton.id = 'paddle-pay-button';
+        paddleButton.className = 'paddle-checkout-button';
+        paddleButton.innerHTML = this.$t('Pay with Paddle');
+        paddleButton.style.cssText = `
+            width: 100%;
+            padding: 12px 24px;
+            background: #1a73e8;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            font-weight: 500;
+            cursor: pointer;
+        `;
+
+        paddleButton.addEventListener('click', async (e) => {
+            e.preventDefault();
+            await this.handlePaddleButtonClick();
+        });
+
+        container.appendChild(paddleButton);
+    }
+
+    async handlePaddleButtonClick() {
+        try {
+            this.paymentLoader?.changeLoaderStatus('processing');
+            
+            if (typeof this.orderHandler === 'function') {
+                const orderData = await this.orderHandler();
+                if (!orderData) {
+                    throw new Error(this.$t('Failed to create order'));
+                }
+
+                // Открыть оверлей оформления заказа Paddle
+                await this.openPaddleOverlay(orderData);
+            } else {
+                throw new Error(this.$t('Order handler is not properly configured'));
+            }
+        } catch (error) {
+            this.paymentLoader?.changeLoaderStatus('Error: ' + error.message);
+            this.displayErrorMessage(
+                document.querySelector('.fluent-cart-checkout_embed_payment_container_paddle'),
+                error.message
+            );
+        }
+    }
+
+    async openPaddleOverlay(orderData) {
+        this.currentOrderData = orderData;
+
+        const paddleData = orderData?.response || orderData;
+        const items = paddleData?.paddle_price_ids?.map(item => ({
+            priceId: item.price_id,
+            quantity: parseInt(item.quantity) || 1
+        }));
+
+        if (!items || items.length === 0) {
+            throw new Error(this.$t('No Paddle price IDs found in order data'));
+        }
+
+        Paddle.Checkout.open({
+            settings: {
+                displayMode: 'overlay',
+                theme: this.intent?.theme || 'light',
+                locale: this.intent?.locale || 'en'
+            },
+            items: items,
+            customData: {
+                fct_order_hash: orderData?.data?.order?.hash || '',
+                fct_transaction_hash: orderData?.data?.transaction?.hash || '',
+            }
+        });
+    }
+
+    handlePaddleEvent(eventData) {
+        switch (eventData.name) {
+            case 'checkout.completed':
+                this.handlePaddlePaymentSuccess(eventData.data);
+                break;
+            case 'checkout.closed':
+                this.handlePaddleCheckoutClosed(eventData.data);
+                break;
+            case 'checkout.payment.failed':
+                this.handlePaddlePaymentFailed(eventData.data);
+                break;
+            case 'checkout.error':
+                this.handlePaddleError(eventData.data);
+                break;
+        }
+    }
+
+    async handlePaddlePaymentSuccess(paddleData) {
+        try {
+            this.paymentLoader?.changeLoaderStatus('confirming');
+            const transactionId = paddleData?.transaction_id;
+
+            if (!transactionId) {
+                this.paymentLoader?.changeLoaderStatus(this.$t('Error: Missing transaction ID'));
+                return;
+            }
+
+            const customData = paddleData.custom_data;
+            const confirmResponse = await this.confirmPayment(transactionId, customData);
+
+            if (confirmResponse?.redirect_url) {
+                this.paymentLoader?.changeLoaderStatus('redirecting');
+                window.location.href = confirmResponse.redirect_url;
+            }
+        } catch (error) {
+            this.paymentLoader?.changeLoaderStatus('Error: ' + error.message);
+        }
+    }
+
+    displayErrorMessage(container, message) {
+        const errorDiv = document.createElement('div');
+        errorDiv.style.color = 'red';
+        errorDiv.textContent = message;
+        container.appendChild(errorDiv);
+    }
+}
+
+// Инициализировать когда FluentCart вызывает событие
+window.addEventListener("fluent_cart_load_payments_paddle", function (e) {
+    fetch(e.detail.paymentInfoUrl, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "X-WP-Nonce": e.detail.nonce,
+        },
+        credentials: 'include'
+    }).then(async (response) => {
+        response = await response.json();
+        new PaddleCheckout(e.detail.form, e.detail.orderHandler, response, e.detail.paymentLoader).init();
+    }).catch(error => {
+        console.error('Failed to load Paddle payment info:', error);
+    });
+});
+```
+
+**Ключевые сведения:**
+
+- Комплексная локализация: Все сообщения, отображаемые пользователю, переведены
+- Обработка заказов в реальном времени: Данные корзины обрабатываются по запросу
+- Обнаружение подписки: Автоматическое переключение режима на основе содержимого корзины
+- Настройка интерфейса: Обширные опции темизации и стилизации
+- Проверка валюты: Предварительная проверка поддержки валюты
