@@ -395,3 +395,477 @@ private function mapBillingCycle($subscription)
 - Отдельное хранение подписки и транзакции
 - Комплексное сопоставление элементов для повторяющегося ценообразования
 - Комплексное хранение метаданных для обработки веб-хуков
+
+# Обработка платежей
+
+## Шаблон делегирования платежей
+
+```php
+public function makePaymentFromPaymentInstance(PaymentInstance $paymentInstance)
+{
+    $order = $paymentInstance->order;
+
+    if ($paymentInstance->subscription) {
+        return (new Processor())->handleSubscriptionPayment($paymentInstance);
+    }
+
+    return (new Processor())->handleSinglePayment($paymentInstance);
+}
+```
+
+**Ключевые сведения:**
+
+- Делегирует специализированному классу обработчика
+- Четкое разделение между одиночными и платежами по подписке
+- Сохраняет принцип единственной ответственности
+
+## Слой коммуникации с API
+
+```php
+class API
+{
+    public static function makeRequest($endpoint, $data = [], $method = 'POST', $mode = '')
+    {
+        $settings = self::getSettings();
+        
+        if (!$mode) {
+            $mode = $settings->getMode(); // Получить текущий режим оплаты из настроек
+        }
+
+        $apiKey = $settings->getApiKey($mode);
+        if (empty($apiKey)) {
+            return new \WP_Error('paddle_api_key_missing', 'API key is missing');
+        }
+
+        $baseUrl = $mode === 'test' 
+            ? 'https://sandbox-api.paddle.com' 
+            : 'https://api.paddle.com';
+
+        $response = wp_remote_request($baseUrl . $endpoint, [
+            'method' => $method,
+            'headers' => [
+                'Authorization' => 'Bearer ' . $apiKey,
+                'Content-Type' => 'application/json',
+            ],
+            'body' => $method !== 'GET' ? json_encode($data) : null,
+            'timeout' => 30
+        ]);
+
+        // Обработка ошибок...
+        return $decodedBody;
+    }
+}
+```
+
+**Ключевые сведения:**
+
+- Выбор конечной точки с учетом среды
+- Последовательная обработка ошибок с WP_Error
+- Правильная настройка таймаута
+- Аутентификация по токену Bearer
+- Возврат к режиму настроек при отсутствии параметра режима
+- Лучшая практика: Всегда явно передавать параметр режима для согласованности
+
+## Комплексная реализация веб-хуков/IPN
+
+### Полная архитектура обработки веб-хуков
+
+Шлюз Paddle реализует сложную трехуровневую систему обработки веб-хуков, которая обрабатывает все события оплаты и подписки:
+
+```php
+class IPN
+{
+    private PaddleSettings $settings;
+
+    public function __construct()
+    {
+        $this->settings = new PaddleSettings();
+    }
+
+    /**
+     * Инициализировать все обработчики событий веб-хуков
+     */
+    public function init(): void
+    {
+        // События жизненного цикла платежа
+        add_action('fluent_cart/payments/paddle/webhook_transaction_paid', [$this, 'handleTransactionPaid'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_transaction_completed', [$this, 'handleTransactionCompleted'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_transaction_payment_failed', [$this, 'handleTransactionPaymentFailed'], 10, 1);
+
+        // События жизненного цикла подписки
+        add_action('fluent_cart/payments/paddle/webhook_subscription_created', [$this, 'handleSubscriptionActivated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_activated', [$this, 'handleSubscriptionActivated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_updated', [$this, 'handleSubscriptionUpdated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_canceled', [$this, 'handleSubscriptionCanceled'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_paused', [$this, 'handleSubscriptionUpdated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_resumed', [$this, 'handleSubscriptionUpdated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_past_due', [$this, 'handleSubscriptionUpdated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_payment_received', [$this, 'handleSubscriptionPaymentReceived'], 10, 1);
+
+        // События возврата/корректировки
+        add_action('fluent_cart/payments/paddle/webhook_adjustment_created', [$this, 'handleAdjustmentCreated'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_adjustment_updated', [$this, 'handleAdjustmentUpdated'], 10, 1);
+    }
+
+    /**
+     * Основная точка входа и обработки веб-хука
+     */
+    public function verifyAndProcess()
+    {
+        $rawPayload = file_get_contents('php://input');
+        $payload = json_decode($rawPayload, true);
+
+        if (!$payload) {
+            $this->sendResponse(400, 'Invalid JSON payload');
+            return;
+        }
+
+        // Проверить подпись веб-хука если не отключена
+        if (!$this->settings->isWebhookVerificationDisabled()) {
+            $webhookSecret = $this->settings->getWebhookSecret();
+            if (empty($webhookSecret)) {
+                error_log('Paddle Webhook Failed: Webhook secret not configured');
+                $this->sendResponse(500, 'Webhook secret not configured');
+                return;
+            }
+
+            $verifier = new WebhookVerifier($webhookSecret);
+            $paddleSignature = $_SERVER['HTTP_PADDLE_SIGNATURE'];
+
+            if (!$verifier->verify($paddleSignature, $rawPayload)) {
+                error_log('Paddle Webhook Failed: Invalid webhook signature');
+                $this->sendResponse(401, 'Invalid webhook signature');
+                return;
+            }
+        }
+
+        // Получить заказ из данных веб-хука
+        $order = PaddleHelper::getOrderFromWebhookData($payload);
+        if (!$order) {
+            $this->sendResponse(200, 'Order not found');
+            return;
+        }
+
+        $eventType = Arr::get($payload, 'event_type');
+
+        // Проверить принятые события
+        $acceptedEvents = [
+            'transaction.paid', 'transaction.completed', 'transaction.payment_failed',
+            'adjustment.created', 'adjustment.updated',
+            'subscription.created', 'subscription.activated', 'subscription.updated',
+            'subscription.canceled', 'subscription.paused', 'subscription.resumed', 
+            'subscription.past_due'
+        ];
+
+        if (!in_array($eventType, $acceptedEvents)) {
+            $this->sendResponse(200, 'Event type not handled');
+            return;
+        }
+
+        // Записать веб-хук для отладки
+        do_action('fluent_cart/paddle_webhook_received', [
+            'event_type' => $eventType,
+            'data' => $payload,
+            'raw' => $rawPayload,
+            'order' => $order
+        ]);
+
+        // Обработать конкретное событие веб-хука
+        $eventTypeFormatted = str_replace('.', '_', $eventType);
+
+        // Обработка обнаружения продления подписки
+        if ($eventTypeFormatted === 'transaction_completed' || $eventTypeFormatted === 'transaction_paid') {
+            $paddleTransaction = Arr::get($payload, 'data');
+            $vendorSubscriptionId = Arr::get($paddleTransaction, 'subscription_id');
+
+            if ($vendorSubscriptionId) {
+                $eventTypeFormatted = 'subscription_payment_received';
+            }
+        }
+
+        // Вызвать конкретный обработчик событий
+        if (has_action('fluent_cart/payments/paddle/webhook_' . $eventTypeFormatted)) {
+            do_action('fluent_cart/payments/paddle/webhook_' . $eventTypeFormatted, [
+                'event_type' => $eventType,
+                'data' => $payload,
+                'raw' => $rawPayload,
+                'order' => $order
+            ]);
+            
+            $this->sendResponse(200, 'Webhook processed successfully');
+        } else {
+            $this->sendResponse(200, 'No handler found for event type');
+        }
+    }
+}
+```
+
+### Индивидуальные обработчики событий
+
+#### Обработчик завершения платежа
+
+```php
+public function handleTransactionPaid($webhookData)
+{
+    $payload = Arr::get($webhookData, 'data');
+    $paddleTransaction = Arr::get($payload, 'data');
+    $paddleTransactionId = Arr::get($paddleTransaction, 'id');
+
+    // Извлечь пользовательские данные для корреляции
+    $customData = Arr::get($paddleTransaction, 'custom_data', []);
+    $transactionHash = Arr::get($customData, 'fct_transaction_hash');
+
+    // Найти транзакцию по ID поставщика или хэшу
+    $transactionModel = OrderTransaction::query()->where('vendor_charge_id', $paddleTransactionId)->first();
+
+    if (!$transactionModel && $transactionHash) {
+        $transactionModel = OrderTransaction::query()->where('uuid', $transactionHash)->first();
+    }
+
+    if (!$transactionModel || $transactionModel->status === Status::TRANSACTION_SUCCEEDED) {
+        return false;
+    }
+
+    // Использовать сервис подтверждения FluentCart
+    (new Confirmations())->confirmPaymentSuccessByCharge($transactionModel, [
+        'vendor_charge_id' => $paddleTransactionId,
+        'charge' => $paddleTransaction
+    ]);
+
+    return true;
+}
+```
+
+#### Обработчик управления подпиской
+
+```php
+public function handleSubscriptionActivated($webhookData)
+{
+    $data = Arr::get($webhookData, 'data');
+    $paddleSubscription = Arr::get($data, 'data');
+    $order = Arr::get($webhookData, 'order');
+
+    $customData = Arr::get($paddleSubscription, 'custom_data', []);
+    $subscriptionHash = Arr::get($customData, 'fct_subscription_hash');
+    $vendorSubscriptionId = Arr::get($paddleSubscription, 'id');
+
+    // Найти подписку по ID поставщика или хэшу
+    $subscription = Subscription::query()->where('vendor_subscription_id', $vendorSubscriptionId)->first();
+
+    if (!$subscription) {
+        $subscription = Subscription::query()->where('uuid', $subscriptionHash)->first();
+    }
+
+    if (!$subscription) {
+        return false;
+    }
+
+    // Обновить подписку с полными данными
+    $billCount = OrderTransaction::query()->where('subscription_id', $subscription->id)->count();
+    $updateData = [
+        'vendor_subscription_id' => Arr::get($paddleSubscription, 'id'),
+        'current_payment_method' => 'paddle',
+        'status' => PaddleHelper::transformSubscriptionStatus(Arr::get($paddleSubscription, 'status')),
+        'bill_count' => $billCount,
+        'next_billing_date' => gmdate('Y-m-d H:i:s', strtotime(Arr::get($paddleSubscription, 'next_billed_at'))),
+        'vendor_response' => json_encode($paddleSubscription)
+    ];
+
+    $oldStatus = $subscription->status;
+    $subscription->update($updateData);
+
+    // Вызвать событие активации подписки для новых подписок
+    if (in_array($subscription->status, [Status::SUBSCRIPTION_ACTIVE, Status::SUBSCRIPTION_TRIALING]) 
+        && !in_array($oldStatus, [Status::SUBSCRIPTION_ACTIVE, Status::SUBSCRIPTION_TRIALING]) 
+        && $subscription->bill_count === 0) {
+        
+        (new SubscriptionActivated($subscription, $order, $order->customer))->dispatch();
+    }
+
+    return true;
+}
+```
+
+#### Обработчик обработки возврата
+
+```php
+public function handleAdjustmentCreated($webhookData)
+{
+    $payload = Arr::get($webhookData, 'data');
+    $paddleAdjustment = Arr::get($payload, 'data');
+    $paddleAdjustmentId = Arr::get($paddleAdjustment, 'id');
+    $action = Arr::get($paddleAdjustment, 'action');
+
+    // Обрабатывать только корректировки возврата
+    if ($action !== 'refund') {
+        return false;
+    }
+
+    $parentTransactionId = Arr::get($paddleAdjustment, 'transaction_id');
+    $parentTransaction = OrderTransaction::query()->where('vendor_charge_id', $parentTransactionId)->first();
+
+    if (!$parentTransaction) {
+        return false;
+    }
+
+    // Рассчитать сумму возврата из элементов корректировки
+    $paddleRefundAmount = 0;
+    foreach (Arr::get($paddleAdjustment, 'items', []) as $item) {
+        $paddleRefundAmount += Arr::get($item, 'totals.total', 0);
+    }
+
+    $status = $this->transformAdjustmentStatus(Arr::get($paddleAdjustment, 'status'));
+
+    // Использовать сервис возврата FluentCart
+    return \FluentCart\App\Services\Payments\Refund::createOrRecordRefund([
+        'vendor_charge_id' => $paddleAdjustmentId,
+        'payment_method' => 'paddle',
+        'payment_mode' => $parentTransaction->payment_mode, // Использовать сохраненный режим заказа
+        'status' => $status,
+        'total' => $paddleRefundAmount,
+    ], $parentTransaction);
+}
+
+public function handleAdjustmentUpdated($webhookData)
+{
+    $payload = Arr::get($webhookData, 'data');
+    $paddleAdjustment = Arr::get($payload, 'data');
+    $paddleAdjustmentId = Arr::get($paddleAdjustment, 'id');
+
+    $adjustmentTransaction = OrderTransaction::query()->where('vendor_charge_id', $paddleAdjustmentId)->first();
+
+    if (!$adjustmentTransaction) {
+        return false;
+    }
+
+    // Обновить статус возврата
+    $adjustmentTransaction->update([
+        'status' => $this->transformAdjustmentStatus(Arr::get($paddleAdjustment, 'status'))
+    ]);
+
+    // Вызвать событие возврата если завершено
+    if ($adjustmentTransaction->status === Status::TRANSACTION_REFUNDED) {
+        (new OrderRefund($order, $adjustmentTransaction))->dispatch();
+    }
+
+    return true;
+}
+```
+
+#### Обработчик продления подписки
+
+```php
+public function handleSubscriptionPaymentReceived($webhookData)
+{
+    $order = Arr::get($webhookData, 'order');
+    $payload = Arr::get($webhookData, 'data');
+    $paddleSubscriptionId = Arr::get($payload, 'data.subscription_id');
+
+    // Найти подписку
+    $subscriptionModel = Subscription::query()->where('vendor_subscription_id', $paddleSubscriptionId)->first();
+
+    if (!$subscriptionModel) {
+        $subscriptionModel = Subscription::query()->where('parent_order_id', $order->id)->first();
+    }
+
+    if (!$subscriptionModel) {
+        return false;
+    }
+
+    // Повторная синхронизация данных подписки из удаленного источника
+    $subscriptionModel->reSyncFromRemote();
+
+    return true;
+}
+```
+
+**Ключевые сведения:**
+
+- Полное покрытие событий: Обрабатывает все события оплаты, подписки и возврата
+- Умное обнаружение событий: Автоматически обнаруживает продления подписки против новых платежей
+- Интеграция методов сервиса: Использует методы сервиса FluentCart вместо ручного вызова хуков
+- Надежная обработка ошибок: Комплексная проверка и ответы на ошибки
+- Корреляция данных: Использует поля пользовательских данных для корреляции веб-хуков с локальными записями
+- Управление статусом: Правильные преобразования и обновления статуса
+- Проверка подписи: Необязательная, но рекомендуемая проверка безопасности
+- Интеграция ведения журнала: Использует систему действий FluentCart для отладки
+
+## Реализация веб-хука
+
+### Проверка подписи
+
+```php
+public static function verifyWebhook($payload = null, $signature = null, $mode = '')
+{
+    if ($payload === null) {
+        $payload = file_get_contents('php://input');
+    }
+
+    if ($signature === null) {
+        $signature = $_SERVER['HTTP_PADDLE_SIGNATURE'] ?? '';
+    }
+
+    return self::verifyWebhookSignature($payload, $signature, $mode);
+}
+
+private static function verifyWebhookSignature($payload, $signature, $mode)
+{
+    $settings = new PaddleSettings();
+    $secret = $settings->getWebhookSecret($mode);
+    
+    if (!$secret || !$signature) {
+        return false;
+    }
+
+    // Специфическая логика проверки подписи Paddle
+    // Это использует формат и алгоритм подписи Paddle
+    return hash_equals($expectedSignature, $signature);
+}
+```
+
+**Ключевые сведения:**
+
+- Гибкая обработка параметров (позволяет тестирование)
+- Выбор секрета с учетом среды
+- Использует hash_equals для защиты от атак по времени
+- Алгоритмы подписи, специфичные для шлюза
+
+### Обработка событий
+
+```php
+class IPN
+{
+    public function init(): void
+    {
+        // Регистрация обработчиков событий веб-хука
+        add_action('fluent_cart/payments/paddle/webhook_transaction_paid', [$this, 'handleTransactionPaid'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_transaction_completed', [$this, 'handleTransactionCompleted'], 10, 1);
+        add_action('fluent_cart/payments/paddle/webhook_subscription_created', [$this, 'handleSubscriptionCreated'], 10, 1);
+        // ... больше обработчиков
+    }
+
+    public function verifyAndProcess(): void
+    {
+        $payload = file_get_contents('php://input');
+        $signature = $_SERVER['HTTP_PADDLE_SIGNATURE'] ?? '';
+
+        if (!API::verifyWebhook($payload, $signature)) {
+            http_response_code(401);
+            exit('Unauthorized');
+        }
+
+        $data = json_decode($payload, true);
+        $this->processWebhookEvent($data);
+        
+        http_response_code(200);
+        exit('OK');
+    }
+}
+```
+
+**Ключевые сведения:**
+
+- Использует систему действий WordPress для обработки событий
+- Модульная обработка событий
+- Правильные коды HTTP-ответа
+- Ранний выход после обработки
