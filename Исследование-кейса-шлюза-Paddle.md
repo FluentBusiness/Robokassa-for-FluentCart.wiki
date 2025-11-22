@@ -1180,3 +1180,450 @@ window.addEventListener("fluent_cart_load_payments_paddle", function (e) {
 - Обнаружение подписки: Автоматическое переключение режима на основе содержимого корзины
 - Настройка интерфейса: Обширные опции темизации и стилизации
 - Проверка валюты: Предварительная проверка поддержки валюты
+
+# Расширенные производственные функции
+
+## Комплексные настройки с динамическими инструкциями
+
+```php
+public function fields(): array
+{
+    $webhookInstructions = $this->getWebhookInstructions();
+
+    $testSchema = [
+        'test_api_key' => array(
+            'value' => '',
+            'label' => __('Sandbox API Key', 'fluent-cart-pro'),
+            'type' => 'password',
+            'placeholder' => __('Your sandbox API key', 'fluent-cart-pro'),
+            'help_text' => __('Get your API key from Paddle Dashboard > Developer Tools > Authentication', 'fluent-cart-pro')
+        ),
+        'test_client_token' => array(
+            'value' => '',
+            'label' => __('Sandbox Client Token / Public Key', 'fluent-cart-pro'),
+            'type' => 'text',
+            'placeholder' => __('Your sandbox client token', 'fluent-cart-pro'),
+            'help_text' => __('Optional: Used for frontend checkout integration', 'fluent-cart-pro')
+        ),
+        'test_webhook_secret' => array(
+            'value' => '',
+            'label' => __('Sandbox Webhook Secret', 'fluent-cart-pro'),
+            'type' => 'password',
+            'placeholder' => __('Your sandbox webhook secret', 'fluent-cart-pro'),
+            'help_text' => __('Used to verify webhook signatures', 'fluent-cart-pro')
+        ),
+        'test_webhook_desc' => array(
+            'value' => $webhookInstructions,
+            'label' => __('Webhook Configuration', 'fluent-cart-pro'),
+            'type' => 'html_attr'
+        ),
+    ];
+
+    // Структура Live аналогична...
+
+    return array(
+        'notice' => [
+            'value' => $this->renderStoreModeNotice(),
+            'label' => __('Store Mode notice', 'fluent-cart-pro'),
+            'type' => 'notice'
+        ],
+        'beta_notice' => [
+            'value' => '<p class="text-gray-500">Paddle payment gateway is currently in beta. Please use with caution!</p>',
+            'label' => __('Beta Notice', 'fluent-cart-pro'),
+            'type' => 'html_attr'
+        ],
+        'payment_mode' => [
+            'type' => 'tabs',
+            'schema' => [
+                [
+                    'type' => 'tab',
+                    'label' => __('Live credentials', 'fluent-cart-pro'),
+                    'value' => 'live',
+                    'schema' => $liveSchema
+                ],
+                [
+                    'type' => 'tab',
+                    'label' => __('Test credentials', 'fluent-cart-pro'),
+                    'value' => 'test',
+                    'schema' => $testSchema
+                ]
+            ]
+        ],
+        'paddle_checkout_theme' => [
+            'value' => 'light',
+            'label' => __('Paddle Checkout Theme', 'fluent-cart-pro'),
+            'type' => 'select',
+            'options' => [
+                'light' => ['label' => __('Light', 'fluent-cart-pro'), 'value' => 'light'],
+                'dark' => ['label' => __('Dark', 'fluent-cart-pro'), 'value' => 'dark']
+            ],
+            'tooltip' => __('Theme to use for Paddle checkout modal', 'fluent-cart-pro')
+        ],
+        'paddle_checkout_button_text' => [
+            'value' => __('Pay with Paddle', 'fluent-cart-pro'),
+            'label' => __('Paddle Checkout Button Text', 'fluent-cart-pro'),
+            'type' => 'text',
+            'placeholder' => __('Pay with Paddle', 'fluent-cart-pro'),
+            'tooltip' => __('Text to display on the Paddle checkout button', 'fluent-cart-pro')
+        ],
+        'paddle_checkout_button_color' => [
+            'value' => '',
+            'label' => __('Paddle Checkout Button Color', 'fluent-cart-pro'),
+            'type' => 'color',
+            'tooltip' => __('Color of the Paddle checkout button', 'fluent-cart-pro')
+        ],
+        'disable_webhook_verification' => [
+            'value' => 'no',
+            'label' => __('Disable Webhook Verification', 'fluent-cart-pro'),
+            'type' => 'checkbox',
+            'tooltip' => __('Only disable this for testing purposes. Keep enabled for production.', 'fluent-cart-pro')
+        ]
+    );
+}
+
+public function getWebhookInstructions()
+{
+    $webhook_url = $this->getWebhookUrl();
+    $eventsHtml = $this->getEventshtml();
+
+    // Динамические HTML-инструкции на основе состояния конфигурации
+    $instructionsHtml =
+        '<div class="paddle-webhook-instructions" style="padding:12px 0;">'
+        . '<p><strong>' . esc_html__('Webhook URL:', 'fluent-cart-pro') . '</strong> '
+        . '<code class="copyable-content" data-copy="' . esc_attr($webhook_url) . '">' . esc_html($webhook_url) . '</code></p>'
+        . '<p>' . esc_html__('You should configure your Paddle webhooks to get all updates of your payments remotely.', 'fluent-cart-pro') . '</p>'
+        . '<p>' . esc_html__('Select the following events:', 'fluent-cart-pro') . '</p>'
+        . '<p style="display:flex; align-items:center; flex-wrap:wrap; gap:8px 4px;">' . wp_kses_post($eventsHtml) . '</p>'
+        . '</div>';
+
+    return $instructionsHtml;
+}
+```
+
+## Поддержка нескольких сред с безопасностью
+
+```php
+public static function beforeSettingsUpdate($data, $oldSettings): array
+{
+    $mode = Arr::get($data, 'payment_mode', 'live');
+    $apiKeyField = $mode . '_api_key';
+    
+    // Шифровать конфиденциальные данные перед хранением
+    $data[$apiKeyField] = Helper::encryptKey($data[$apiKeyField]);
+    
+    return $data;
+}
+
+public static function validateSettings($data): array
+{
+    $mode = Arr::get($data, 'payment_mode', 'live');
+    $apiKey = Arr::get($data, $mode . '_api_key');
+
+    if (empty($apiKey)) {
+        return [
+            'status' => 'failed',
+            'message' => __('API key is required.', 'fluent-cart-pro')
+        ];
+    }
+
+    // Можно добавить проверку подключения к API здесь
+    // $testResponse = API::testConnection($apiKey, $mode);
+    
+    return [
+        'status' => 'success',
+        'message' => __('Paddle gateway credentials verified successfully!', 'fluent-cart-pro')
+    ];
+}
+```
+
+## Управление валютами и URL транзакций
+
+```php
+public function isCurrencySupported(): bool
+{
+    $supportedCurrencies = [
+        'USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF', 'HKD', 'SGD', 'SEK',
+        'ARS', 'BRL', 'CNY', 'COP', 'CZK', 'DKK', 'HUF', 'ILS', 'INR', 'KRW',
+        'MXN', 'NOK', 'NZD', 'PLN', 'RUB', 'THB', 'TRY', 'TWD', 'UAH', 'VND', 'ZAR'
+    ];
+
+    return in_array(strtoupper(CurrencySettings::get('currency')), $supportedCurrencies);
+}
+
+public function getTransactionUrl($url, $data)
+{
+    if (Arr::get($data, 'transaction_type') === 'refund') {
+        $parentTransaction = OrderTransaction::query()->where('id', Arr::get($data, 'transaction.meta.parent_id'))->first();
+        $data['vendor_charge_id'] = $parentTransaction->vendor_charge_id;
+    }
+
+    // Использовать payment_mode из данных транзакции (сохраненный режим заказа во время оформления)
+    if (Arr::get($data, 'payment_mode') === 'test') {
+        return 'https://sandbox-vendors.paddle.com/transactions-v2/' . Arr::get($data, 'vendor_charge_id');
+    }
+
+    return 'https://vendors.paddle.com/transactions-v2/' . Arr::get($data, 'vendor_charge_id');
+}
+
+public function getSubscriptionUrl($url, $data)
+{
+    // Использовать payment_mode из данных подписки (сохраненный режим заказа во время оформления)
+    if (Arr::get($data, 'payment_mode') === 'test') {
+        return 'https://sandbox-vendors.paddle.com/subscriptions-v2/' . Arr::get($data, 'vendor_subscription_id');
+    }
+
+    return 'https://vendors.paddle.com/subscriptions-v2/' . Arr::get($data, 'vendor_subscription_id');
+}
+```
+
+## Обработка URL успеха и отмены
+
+```php
+public function getSuccessUrl($transaction, $args = [])
+{
+    $paymentHelper = new PaymentHelper($this->getMeta('route'));
+    return $paymentHelper->successUrl($transaction->uuid, $args);
+}
+
+public static function getCancelUrl(): string
+{
+    $checkoutPage = (new StoreSettings())->getCheckoutPage();
+    $cartHash = $_GET['fct_cart_hash'] ?? '';
+    
+    if ($cartHash) {
+        return add_query_arg([
+            'fct_cart_hash' => $cartHash
+        ], $checkoutPage);
+    }
+    
+    return $checkoutPage;
+}
+```
+
+**Ключевые сведения:**
+
+- Динамическая конфигурация: Интерфейс настроек изменяется на основе состояния конфигурации
+- Подход с приоритетом безопасности: Шифрование ключа API и безопасное хранение
+- Осведомленность о среде: Все URL и конечные точки специфичны для среды
+- Комплексная проверка: Проверка настроек с опциональным тестированием API
+- Пользовательский опыт: Полезные инструкции и копируемый контент
+- Готовность к продакшену: Обширные опции настройки для брендинга
+- Управление URL: Правильная обработка URL успеха/отмены с сохранением состояния корзины
+
+## Шаблон регистрации
+
+```php
+public static function register()
+{
+    fluent_cart_api()->registerCustomPaymentMethod('paddle', new self());
+}
+```
+
+**Ключевые сведения:**
+
+- Простой статический метод регистрации
+- Шаблон самосоздания
+- Вызывается из файла загрузки
+
+## Комплексные извлеченные уроки
+
+### 1. Полное управление жизненным циклом платежей
+- Разовые платежи: Полный поток транзакций от создания до подтверждения
+- Платежи по подписке: Сложные циклы выставления счетов, пробные периоды и обработка продления
+- Обработка возвратов: Комплексное управление корректировками и возвратами
+- Синхронизация статуса: Обновления статуса в реальном времени через веб-хуки
+
+### 2. Трехуровневая архитектура веб-хуков
+- Точка входа: Один метод handleIPN() для всего трафика веб-хуков
+- Центральный процессор: verifyAndProcess() с проверкой подписи и маршрутизацией
+- Обработчики событий: Конкретные обработчики для каждого типа события с использованием сервисов FluentCart
+- Обработка ошибок: Комплексные коды HTTP-ответа и ведение журнала
+
+### 3. Интеграция методов сервиса
+- StatusHelper: Автоматическая синхронизация статуса заказа и вызов хуков
+- Сервис возврата: Полное управление транзакциями возврата
+- SubscriptionService: Обработка жизненного цикла подписки и продления
+- Сервис подтверждения: Подтверждение платежа со сложной обработкой данных
+
+### 4. Безопасность, готовая к продакшену
+- Проверка подписи: Необязательная, но рекомендуемая проверка подписи веб-хука
+- Шифрование ключа API: Безопасное хранение конфиденциальных учетных данных
+- Разделение сред: Полная изоляция тестового/живого режима
+- Проверка ввода: Комплексная проверка и очистка данных
+
+### 5. Архитектура расширенных настроек
+- Динамическая конфигурация: Интерфейс, который изменяется на основе текущих настроек
+- Интерфейс с вкладками: Чистое разделение тестовых/живых учетных данных
+- Визуальная настройка: Обширные опции темизации и брендинга
+- Полезные инструкции: Динамическое руководство по настройке веб-хука
+
+### 6. Совершенство интеграции интерфейса
+- Загрузка нескольких скриптов: Внешний SDK + пользовательские скрипты интеграции
+- Комплексная локализация: Все сообщения, отображаемые пользователю, переведены
+- Обработка в реальном времени: Динамическая обработка заказа и корзины
+- Настройка интерфейса: Обширные опции внешнего вида оформления заказа
+
+### 7. Сложность управления подписками
+- Сопоставление цикла выставления счетов: Сложная обработка интервала и частоты
+- Поддержка пробного периода: Запланированная активация после пробных периодов
+- Обнаружение продления: Умное обнаружение подписки против разовых платежей
+- Преобразование статуса: Специфичное для шлюза сопоставление со статусом FluentCart
+
+### 8. Шаблоны архитектуры данных
+- Пользовательские поля данных: Корреляция веб-хуков через пользовательские метаданные
+- Комплексное хранение: Полное хранение ответов шлюза для отладки
+- Сопоставление статуса: Двунаправленное преобразование статуса
+- Отношения транзакций: Родительско-дочерние отношения для возвратов
+
+## Применение к разработке вашего шлюза
+
+### Существенные шаблоны реализации
+
+#### Структура класса шлюза
+
+```php
+// Полное объявление функций
+public array $supportedFeatures = ['payment', 'refund', 'webhook', 'subscriptions'];
+
+// Композиция вместо наследования
+public function __construct() {
+    parent::__construct(new YourSettings(), new YourSubscriptions());
+}
+```
+
+#### Делегирование обработки платежей
+
+```php
+// Чистое разделение обязанностей
+public function makePaymentFromPaymentInstance(PaymentInstance $instance) {
+    if ($instance->subscription) {
+        return (new Processor())->handleSubscriptionPayment($instance);
+    }
+    return (new Processor())->handleSinglePayment($instance);
+}
+```
+
+#### Реализация архитектуры веб-хуков
+
+```php
+// Шаблон трех слоев
+public function handleIPN() { $this->verifyAndProcess(); }
+private function verifyAndProcess() { /* проверка + маршрутизация */ }
+public function handleSpecificEvent($data) { /* использовать методы сервиса */ }
+```
+
+#### Использование методов сервиса
+
+```php
+// Использовать сервисы FluentCart вместо ручных хуков
+(new StatusHelper($order))->syncOrderStatuses($transaction);
+Refund::createOrRecordRefund([...], $parentTransaction);
+SubscriptionService::recordManualRenewal($subscription, $transaction, $args);
+```
+
+#### Реализация конфигурации с учетом среды
+
+```php
+// Динамическая конфигурация на основе режима
+public function getApiKey($mode = '') {
+    if (!$mode) $mode = $this->getMode(); // Получает режим оплаты из настроек
+    return $this->get($mode . '_api_key');
+}
+
+// Вызовы API должны использовать режим заказа для согласованности
+API::createTransaction($data, $order->mode); // Использовать режим заказа
+```
+
+#### Лучшие практики управления режимом
+
+```php
+// ✅ Правильно: Сохранить режим заказа с транзакцией
+$transaction->update(['payment_mode' => $order->mode]);
+
+// ✅ Правильно: Всегда явно передавать режим в вызовы API
+API::createTransaction($data, $order->mode);
+API::refundTransaction($transactionId, $order->mode);
+
+// ✅ Правильно: Использовать режим оплаты для настроек
+$apiKey = $this->settings->getApiKey($this->settings->getMode());
+
+// ⚠️ Работает, но не рекомендуется: Полагаться на откат
+API::createTransaction($data); // Откатывается к режиму настроек
+
+// ❌ Неправильно: Не смешивать режимы
+$transaction->update(['payment_mode' => $this->settings->getMode()]);
+```
+
+### Критические факторы успеха
+
+- Использовать слой сервиса FluentCart: Никогда не вызывать хуки вручную - использовать методы сервиса
+- Реализовать полную обработку веб-хуков: Покрыть все события жизненного цикла платежей
+- Понимать управление режимом: Использовать $order->mode для вызовов API, $this->settings->getMode() для конфигурации
+- Всегда передавать режим явно: Не полагаться на откаты - явно передавать режим во все вызовы API
+- Планировать для подписок: Даже если не в начальной области, проектировать архитектуру для поддержки их
+- Безопасность в первую очередь: Реализовать проверку подписи и безопасное хранение учетных данных
+- Осведомленность о среде: Поддержка тестовых/живых режимов во всей реализации
+- Комплексная обработка ошибок: Правильные HTTP-ответы, ведение журнала и обратная связь с пользователем
+- Интеграция интерфейса: Планировать интеграцию JavaScript SDK и настройку интерфейса
+- Соображения продакшена: Поддержка валют, управление URL, связывание транзакций
+
+### Рамка решений архитектуры
+
+- Композиция вместо наследования: Отдельные классы настроек, подписок и обработки
+- Интеграция слоя сервиса: Использовать встроенные сервисы FluentCart для всех основных операций
+- Веб-хуки, управляемые событиями: Использовать действия WordPress для гибкой обработки событий веб-хуков
+- Разделение среды: Полная изоляция между тестовыми и живыми конфигурациями
+- Безопасность по умолчанию: Реализовать все меры безопасности с самого начала
+- Расширяемый дизайн: Планировать будущие функции, такие как подписки и расширенные опции
+
+Это комплексное исследование случая демонстрирует, что полная реализация платежного шлюза требует тщательного внимания к жизненным циклам платежей, архитектуре веб-хуков, интеграции сервисов, безопасности и пользовательскому опыту - все работает вместе в связной, готовой к продакшену системе.
+
+## Применение к вашему шлюзу
+
+### Шаблоны кода для принятия
+
+#### Структура настроек
+
+```php
+// Получатели с учетом среды
+public function getApiKey($mode = '') {
+    if (!$mode) $mode = $this->getMode();
+    return $this->get($mode . '_api_key');
+}
+```
+
+#### Обработка ошибок
+
+```php
+// Последовательные ответы об ошибках
+if (is_wp_error($response)) {
+    return new \WP_Error('gateway_error', $response->get_error_message());
+}
+```
+
+#### Проверка веб-хуков
+
+```php
+// Всегда проверять веб-хуки
+if (!$this->verifyWebhookSignature($payload, $signature)) {
+    http_response_code(401);
+    exit('Unauthorized');
+}
+```
+
+#### Обнаружение функций
+
+```php
+// Четко объявить поддерживаемые функции
+public array $supportedFeatures = ['payment', 'refund', 'subscriptions', 'webhook'];
+```
+
+### Решения архитектуры
+
+- Использовать композицию вместо наследования для сложной функциональности
+- Разделить коммуникацию с API в выделенные классы
+- Реализовать надлежащую проверку на уровне настроек
+- Планировать локализацию с самого начала
+- Проектировать для тестируемости с внедрением зависимостей
+
+**Далее:** Начните интегрировать пользовательские платежные шлюзы с FluentCart.
